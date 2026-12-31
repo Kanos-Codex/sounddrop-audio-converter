@@ -1,0 +1,6 @@
+{
+  "name": "Sounddrop",
+  "description": "Fast online link audio downloader and multi-format converter powered by FFmpeg. Convert links or local files to MP3, WAV, FLAC, M4A, ALAC, OGG, and Opus with studio controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
