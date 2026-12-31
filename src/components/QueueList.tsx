@@ -1,11 +1,16 @@
+import { useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   Download,
+  ExternalLink,
+  Mic,
+  Music2,
   Pause,
   Play,
   RotateCw,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -37,7 +42,49 @@ interface QueueListProps {
   onMoveItem: (localId: string, direction: 'up' | 'down') => void;
   onChangeItemFormat: (localId: string, format: AudioFormatId) => void;
   onPlayItem: (item: QueueItem) => void;
+  onRecordForItem: (item: QueueItem) => void;
+  onUploadFile: () => void;
   onQueueDemoSamples: () => void;
+}
+
+function safeExternalHref(raw?: string | null): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function ArtworkThumb({ artworkUrl, title }: { artworkUrl?: string | null; title: string }) {
+  const [failed, setFailed] = useState(false);
+
+  if (artworkUrl && !failed) {
+    return (
+      <img
+        src={artworkUrl}
+        alt=""
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="h-11 w-11 shrink-0 rounded border border-[#DDE1E6] object-cover"
+      />
+    );
+  }
+
+  const monogram = title.trim().slice(0, 1).toUpperCase();
+  return (
+    <div
+      className="flex h-11 w-11 shrink-0 items-center justify-center rounded border border-[#DDE1E6] bg-[#F5F6F7] text-[#5A6472]"
+      aria-hidden="true"
+    >
+      {monogram ? (
+        <span className="font-display text-[14px] font-semibold">{monogram}</span>
+      ) : (
+        <Music2 className="h-4 w-4" />
+      )}
+    </div>
+  );
 }
 
 function getPhaseText(item: QueueItem, queuePaused: boolean): string {
@@ -57,9 +104,13 @@ function getPhaseText(item: QueueItem, queuePaused: boolean): string {
       return `Downloading ${item.progressPct}% · ${bytesInfo}`;
     }
     case 'converting': {
-      const speedText = item.realtimeSpeed ? ` · ${item.realtimeSpeed >= 10 ? item.realtimeSpeed.toFixed(1) : item.realtimeSpeed.toFixed(2)}× realtime` : '';
+      const speedText = item.realtimeSpeed
+        ? ` · ${item.realtimeSpeed >= 10 ? item.realtimeSpeed.toFixed(1) : item.realtimeSpeed.toFixed(2)}× realtime`
+        : '';
       return `Converting ${item.progressPct}%${speedText}`;
     }
+    case 'metadata_only':
+      return 'Metadata only · Protected stream';
     case 'done': {
       const speed = formatSpeed(item.durationSec, item.elapsedMs);
       const elapsed = formatElapsed(item.elapsedMs);
@@ -88,17 +139,23 @@ export function QueueList({
   onMoveItem,
   onChangeItemFormat,
   onPlayItem,
+  onRecordForItem,
+  onUploadFile,
   onQueueDemoSamples,
 }: QueueListProps) {
-  const activeCount = items.filter((i) => i.phase === 'downloading' || i.phase === 'converting' || i.phase === 'probing').length;
+  const activeCount = items.filter(
+    (i) => i.phase === 'downloading' || i.phase === 'converting' || i.phase === 'probing',
+  ).length;
   const queuedCount = items.filter((i) => i.phase === 'queued').length;
   const doneCount = items.filter((i) => i.phase === 'done').length;
+  const infoCount = items.filter((i) => i.phase === 'metadata_only').length;
   const failedCount = items.filter((i) => i.phase === 'error').length;
 
   const summaryParts = [
     activeCount > 0 ? `${activeCount} active` : null,
     queuedCount > 0 ? `${queuedCount} queued` : null,
     doneCount > 0 ? `${doneCount} ready` : null,
+    infoCount > 0 ? `${infoCount} info only` : null,
     failedCount > 0 ? `${failedCount} failed` : null,
   ].filter(Boolean);
 
@@ -135,7 +192,7 @@ export function QueueList({
             </select>
           </div>
 
-          {items.length > 0 && (
+          {(activeCount > 0 || queuedCount > 0 || queuePaused) && (
             <button
               type="button"
               onClick={onToggleQueuePaused}
@@ -186,7 +243,7 @@ export function QueueList({
             Your conversion queue is empty
           </p>
           <p className="mt-1 max-w-[440px] text-[13px] text-[#5A6472]">
-            Paste multiple online links above, drop local audio or video files, or load the studio reference batch to watch live progress bars and conversion speeds.
+            Paste multiple online links above, record browser audio, drop local audio or video files, or load the studio reference batch.
           </p>
           <button
             type="button"
@@ -201,12 +258,14 @@ export function QueueList({
           {items.map((item, idx) => {
             const spec = FORMAT_BY_ID[item.options.format];
             const preset = resolveQualityPreset(item.options.format, item.options.qualityId);
+            const isMetadataOnly = item.phase === 'metadata_only';
             const isEditableFormat =
               item.phase === 'queued' || item.phase === 'paused' || item.phase === 'error' || item.phase === 'cancelled';
             const isRunning =
               item.phase === 'downloading' || item.phase === 'converting' || item.phase === 'probing';
             const isPreviewing = activePreviewId === item.serverJobId && item.serverJobId !== null;
             const sizeDelta = computeCompressionNote(item.sourceSizeBytes, item.outputSizeBytes);
+            const externalHref = safeExternalHref(item.externalUrl ?? item.sourceUrl);
 
             const barColor =
               item.phase === 'done'
@@ -222,7 +281,9 @@ export function QueueList({
                 ? 'text-[#15803D]'
                 : item.phase === 'error'
                   ? 'text-[#B42318]'
-                  : 'text-[#4B5563]';
+                  : item.phase === 'metadata_only'
+                    ? 'text-[#B45309]'
+                    : 'text-[#4B5563]';
 
             const barWidth =
               item.phase === 'done'
@@ -231,35 +292,60 @@ export function QueueList({
                   ? Math.max(8, item.progressPct)
                   : Math.max(item.phase === 'queued' ? 0 : 4, item.progressPct);
 
+            const metaLine = [
+              item.artist,
+              item.album,
+              item.platform,
+              item.sourceKind === 'recording'
+                ? 'Browser recording'
+                : item.sourceKind === 'file'
+                  ? `Local file · ${item.sourceLabel}`
+                  : !item.platform
+                    ? item.sourceLabel
+                    : null,
+              item.durationSec ? formatDuration(item.durationSec) : null,
+              item.outputSizeBytes
+                ? `${formatBytes(item.outputSizeBytes)}${sizeDelta ? ` (${sizeDelta})` : ''}`
+                : item.sourceSizeBytes
+                  ? formatBytes(item.sourceSizeBytes)
+                  : null,
+            ]
+              .filter(Boolean)
+              .join(' · ');
+
             return (
               <li
                 key={item.localId}
                 className="px-5 py-4 transition-colors hover:bg-[#FAFBFB]"
               >
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                      <span className="truncate text-[14px] font-semibold text-[#14171C]">
-                        {item.title}
-                      </span>
-                      <span className="font-mono text-[12px] text-[#5A6472] tabular-nums">
-                        {spec.shortLabel} · {preset.label}
-                      </span>
-                    </div>
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <ArtworkThumb artworkUrl={item.artworkUrl} title={item.title} />
 
-                    <p className="mt-0.5 truncate text-[12px] text-[#5A6472] tabular-nums">
-                      {[
-                        item.sourceKind === 'url' ? item.sourceLabel : item.sourceKind === 'file' ? `Local file · ${item.sourceLabel}` : item.sourceLabel,
-                        item.durationSec ? formatDuration(item.durationSec) : null,
-                        item.outputSizeBytes
-                          ? `${formatBytes(item.outputSizeBytes)}${sizeDelta ? ` (${sizeDelta})` : ''}`
-                          : item.sourceSizeBytes
-                            ? formatBytes(item.sourceSizeBytes)
-                            : null,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </p>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                        <span className="truncate text-[14px] font-semibold text-[#14171C]">
+                          {item.title}
+                        </span>
+                        {!isMetadataOnly && (
+                          <span className="font-mono text-[12px] text-[#5A6472] tabular-nums">
+                            {spec.shortLabel} · {preset.label}
+                          </span>
+                        )}
+                      </div>
+
+                      {metaLine && (
+                        <p className="mt-0.5 truncate text-[12px] text-[#5A6472] tabular-nums">
+                          {metaLine}
+                        </p>
+                      )}
+
+                      {item.availability === 'preview' && !isMetadataOnly && (
+                        <p className="mt-0.5 text-[12px] font-medium text-[#B45309]">
+                          Official 30s preview{item.platform ? ` · ${item.platform}` : ''}
+                        </p>
+                      )}
+                    </div>
                   </div>
 
                   {/* Per-item controls */}
@@ -277,6 +363,38 @@ export function QueueList({
                           </option>
                         ))}
                       </select>
+                    )}
+
+                    {isMetadataOnly && (
+                      <>
+                        {externalHref && (
+                          <a
+                            href={externalHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex h-8 items-center gap-1 rounded-md border border-[#C7CDD6] bg-white px-2.5 text-[12px] font-medium text-[#14171C] whitespace-nowrap hover:bg-[#F5F6F7]"
+                          >
+                            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                            <span>Open link</span>
+                          </a>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => onRecordForItem(item)}
+                          className="inline-flex h-8 items-center gap-1 rounded-md bg-[#C73A12] px-2.5 text-[12px] font-medium text-white whitespace-nowrap hover:bg-[#A82F0D] cursor-pointer"
+                        >
+                          <Mic className="h-3 w-3" aria-hidden="true" />
+                          <span>Record tab</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={onUploadFile}
+                          className="inline-flex h-8 items-center gap-1 rounded-md border border-[#C7CDD6] bg-white px-2.5 text-[12px] font-medium text-[#14171C] whitespace-nowrap hover:bg-[#F5F6F7] cursor-pointer"
+                        >
+                          <Upload className="h-3 w-3" aria-hidden="true" />
+                          <span>Upload</span>
+                        </button>
+                      </>
                     )}
 
                     {item.phase === 'done' && item.streamUrl && (
@@ -364,25 +482,36 @@ export function QueueList({
                   </div>
                 </div>
 
-                {/* Individual progress bar */}
-                <div className="mt-3 flex items-center gap-3">
-                  <div
-                    role="progressbar"
-                    aria-label={`Progress for ${item.title}`}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-valuenow={item.phase === 'done' ? 100 : item.progressPct}
-                    className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#E9ECEF]"
-                  >
-                    <div
-                      className={`h-full rounded-full transition-all duration-200 ${barColor}`}
-                      style={{ width: `${barWidth}%` }}
-                    />
+                {/* Progress bar OR honest metadata-only explanation */}
+                {isMetadataOnly ? (
+                  <div className="mt-2.5 flex flex-col gap-0.5 sm:pl-[56px]">
+                    <span className="font-mono text-[11px] font-medium text-[#B45309]">
+                      {getPhaseText(item, queuePaused)}
+                    </span>
+                    {item.statusNote && (
+                      <p className="text-[12px] text-[#4B5563]">{item.statusNote}</p>
+                    )}
                   </div>
-                  <span className={`font-mono text-[11px] font-medium tabular-nums shrink-0 ${phaseTextColor}`}>
-                    {getPhaseText(item, queuePaused)}
-                  </span>
-                </div>
+                ) : (
+                  <div className="mt-3 flex items-center gap-3">
+                    <div
+                      role="progressbar"
+                      aria-label={`Progress for ${item.title}`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={item.phase === 'done' ? 100 : item.progressPct}
+                      className="h-1.5 flex-1 overflow-hidden rounded-full bg-[#E9ECEF]"
+                    >
+                      <div
+                        className={`h-full rounded-full transition-all duration-200 ${barColor}`}
+                        style={{ width: `${barWidth}%` }}
+                      />
+                    </div>
+                    <span className={`font-mono text-[11px] font-medium tabular-nums shrink-0 ${phaseTextColor}`}>
+                      {getPhaseText(item, queuePaused)}
+                    </span>
+                  </div>
+                )}
 
                 {item.phase === 'error' && item.error && (
                   <p role="alert" className="mt-2 text-[12px] text-[#B42318]">

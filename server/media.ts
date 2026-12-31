@@ -17,11 +17,23 @@ import {
 } from '../src/shared/formats.ts';
 import type { ProbeMetadata, ServerJobSnapshot, SourceKind } from '../src/types/audio.ts';
 import {
+  extractAppleMusicId,
+  extractDeezerTrackId,
+  extractMediaFromFeedXml,
+  extractMediaFromHtml,
+  getPlatformOEmbedUrl,
+  sanitizeArtworkUrl,
+  type InspectUrlResult,
+  type MediaAvailability,
+} from './extractors.ts';
+import {
   UrlValidationError,
   resolveConfinedPath,
   sanitizeDownloadFilename,
   validateRemoteMediaUrl,
 } from './security.ts';
+
+const MAX_TEXT_EXTRACT_BYTES = 2 * 1024 * 1024; // 2 MB max for HTML/RSS/JSON metadata parsing
 
 export const MAX_MEDIA_BYTES = 100 * 1024 * 1024; // 100 MB safety ceiling
 export const JOB_TTL_MS = 20 * 60 * 1000; // 20 minutes
@@ -69,6 +81,11 @@ function toPublicSnapshot(job: InternalJob): ServerJobSnapshot {
     phase: job.phase,
     progressPct: job.progressPct,
     title: job.title,
+    artist: job.artist ?? null,
+    album: job.album ?? null,
+    platform: job.platform ?? null,
+    artworkUrl: job.artworkUrl ?? null,
+    availability: job.availability ?? 'full',
     outputFilename: job.outputFilename,
     format: job.format,
     qualityId: job.qualityId,
@@ -285,10 +302,47 @@ export async function probeLocalFile(filePath: string, sourceLabel: string, sour
   };
 }
 
-/**
- * Safely fetch a validated remote URL, manually re-validating every redirect hop.
- */
-async function fetchWithValidatedRedirects(rawUrl: string, signal: AbortSignal): Promise<{ response: Response; finalUrl: string }> {
+interface ResolvedMediaStream {
+  response: Response;
+  finalUrl: string;
+  extractedTitle?: string;
+  extractedArtist?: string;
+  extractedAlbum?: string;
+  extractedArtwork?: string | null;
+  platform?: string | null;
+  availability?: MediaAvailability;
+  sourceNote?: string;
+}
+
+async function readResponseTextCapped(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          chunks.push(value.subarray(0, Math.max(0, value.byteLength - (total - maxBytes))));
+          break;
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function fetchRawWithRedirects(
+  rawUrl: string,
+  signal: AbortSignal,
+  acceptHeader: string,
+): Promise<{ response: Response; finalUrl: string }> {
   let currentUrl = rawUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const validated = await validateRemoteMediaUrl(currentUrl);
@@ -298,7 +352,7 @@ async function fetchWithValidatedRedirects(rawUrl: string, signal: AbortSignal):
       signal,
       headers: {
         'User-Agent': 'Sounddrop-AudioConverter/1.0',
-        Accept: 'audio/*,video/*,application/octet-stream;q=0.9,*/*;q=0.5',
+        Accept: acceptHeader,
       },
     });
 
@@ -313,17 +367,8 @@ async function fetchWithValidatedRedirects(rawUrl: string, signal: AbortSignal):
 
     if (!response.ok) {
       throw new UrlValidationError(
-        `Remote server returned HTTP ${response.status}. Verify the link is publicly accessible and points directly to a media file.`,
+        `Remote server returned HTTP ${response.status}. Verify the link is publicly accessible.`,
         502,
-      );
-    }
-
-    const contentType = (response.headers.get('content-type') || '').toLowerCase();
-    if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
-      await response.body?.cancel();
-      throw new UrlValidationError(
-        'That link returned a web page instead of a direct audio or video file. Paste a direct media file URL (.mp3, .wav, .flac, .m4a, .ogg, .mp4).',
-        422,
       );
     }
 
@@ -331,6 +376,436 @@ async function fetchWithValidatedRedirects(rawUrl: string, signal: AbortSignal):
   }
 
   throw new UrlValidationError('Too many redirects while fetching that link.', 502);
+}
+
+async function fetchPlatformOEmbedMeta(
+  oembedUrl: string,
+  signal: AbortSignal,
+): Promise<{ title?: string; authorName?: string; artworkUrl?: string | null } | null> {
+  if (!oembedUrl) return null;
+  try {
+    const { response } = await fetchRawWithRedirects(oembedUrl, signal, 'application/json');
+    const text = await readResponseTextCapped(response, 256 * 1024);
+    const json = JSON.parse(text) as { title?: unknown; author_name?: unknown; thumbnail_url?: unknown };
+    return {
+      title: typeof json.title === 'string' && json.title.trim() ? json.title.trim() : undefined,
+      authorName: typeof json.author_name === 'string' && json.author_name.trim() ? json.author_name.trim() : undefined,
+      artworkUrl: sanitizeArtworkUrl(json.thumbnail_url),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveAppleMusicPreview(
+  parsed: URL,
+  signal: AbortSignal,
+): Promise<{ previewUrl: string; title?: string; artist?: string; album?: string; artworkUrl?: string | null } | null> {
+  const id = extractAppleMusicId(parsed);
+  if (!id) return null;
+  try {
+    const lookupUrl = `https://itunes.apple.com/lookup?id=${encodeURIComponent(id)}`;
+    const { response } = await fetchRawWithRedirects(lookupUrl, signal, 'application/json');
+    const text = await readResponseTextCapped(response, 512 * 1024);
+    const json = JSON.parse(text) as {
+      results?: Array<{
+        previewUrl?: string;
+        trackName?: string;
+        collectionName?: string;
+        artistName?: string;
+        artworkUrl100?: string;
+      }>;
+    };
+    const match = json.results?.find((r) => typeof r.previewUrl === 'string' && /^https?:\/\//i.test(r.previewUrl));
+    if (!match?.previewUrl) return null;
+    const hiResArt = match.artworkUrl100?.replace(/100x100bb/i, '300x300bb');
+    return {
+      previewUrl: match.previewUrl,
+      title: match.trackName ?? match.collectionName,
+      artist: match.artistName,
+      album: match.collectionName,
+      artworkUrl: sanitizeArtworkUrl(hiResArt ?? match.artworkUrl100),
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveDeezerPreview(
+  parsed: URL,
+  signal: AbortSignal,
+): Promise<{ previewUrl: string; title?: string; artist?: string; album?: string; artworkUrl?: string | null } | null> {
+  const id = extractDeezerTrackId(parsed);
+  if (!id) return null;
+  try {
+    const lookupUrl = `https://api.deezer.com/track/${encodeURIComponent(id)}`;
+    const { response } = await fetchRawWithRedirects(lookupUrl, signal, 'application/json');
+    const text = await readResponseTextCapped(response, 256 * 1024);
+    const json = JSON.parse(text) as {
+      title?: string;
+      preview?: string;
+      artist?: { name?: string };
+      album?: { title?: string; cover_medium?: string; cover?: string };
+    };
+    if (typeof json.preview !== 'string' || !/^https?:\/\//i.test(json.preview)) return null;
+    return {
+      previewUrl: json.preview,
+      title: typeof json.title === 'string' ? json.title : undefined,
+      artist: typeof json.artist?.name === 'string' ? json.artist.name : undefined,
+      album: typeof json.album?.title === 'string' ? json.album.title : undefined,
+      artworkUrl: sanitizeArtworkUrl(json.album?.cover_medium ?? json.album?.cover),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspect any online link without throwing on protected streaming platforms.
+ * Returns direct, preview, multi-track list, or metadata_only status with safe artwork and creator info.
+ */
+export async function inspectRemoteUrl(rawUrl: string): Promise<InspectUrlResult> {
+  const initialValidated = await validateRemoteMediaUrl(rawUrl);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15_000);
+
+  try {
+    // 1. Official Apple Music 30s preview
+    const applePreview = await resolveAppleMusicPreview(initialValidated, controller.signal);
+    if (applePreview) {
+      return {
+        status: 'preview',
+        url: applePreview.previewUrl,
+        title: applePreview.title || extractLabelFromUrl(rawUrl),
+        artist: applePreview.artist ?? null,
+        album: applePreview.album ?? null,
+        platform: 'Apple Music',
+        artworkUrl: applePreview.artworkUrl ?? null,
+        sourceNote: 'Official 30s preview · Apple Music',
+        message: 'Official 30-second public preview clip ready to convert.',
+        candidates: [
+          {
+            url: applePreview.previewUrl,
+            title: applePreview.title,
+            artist: applePreview.artist,
+            album: applePreview.album,
+            artworkUrl: applePreview.artworkUrl ?? undefined,
+            durationLabel: '00:30',
+            availability: 'preview',
+            sourceNote: 'Official 30s preview · Apple Music',
+            priority: 100,
+          },
+        ],
+      };
+    }
+
+    // 2. Official Deezer 30s preview
+    const deezerPreview = await resolveDeezerPreview(initialValidated, controller.signal);
+    if (deezerPreview) {
+      return {
+        status: 'preview',
+        url: deezerPreview.previewUrl,
+        title: deezerPreview.title || extractLabelFromUrl(rawUrl),
+        artist: deezerPreview.artist ?? null,
+        album: deezerPreview.album ?? null,
+        platform: 'Deezer',
+        artworkUrl: deezerPreview.artworkUrl ?? null,
+        sourceNote: 'Official 30s preview · Deezer',
+        message: 'Official 30-second public preview clip ready to convert.',
+        candidates: [
+          {
+            url: deezerPreview.previewUrl,
+            title: deezerPreview.title,
+            artist: deezerPreview.artist,
+            album: deezerPreview.album,
+            artworkUrl: deezerPreview.artworkUrl ?? undefined,
+            durationLabel: '00:30',
+            availability: 'preview',
+            sourceNote: 'Official 30s preview · Deezer',
+            priority: 100,
+          },
+        ],
+      };
+    }
+
+    // 3. Check official oEmbed metadata for streaming services
+    const platformInfo = getPlatformOEmbedUrl(initialValidated);
+    const oembedMeta = platformInfo?.oembedUrl
+      ? await fetchPlatformOEmbedMeta(platformInfo.oembedUrl, controller.signal)
+      : null;
+
+    // 4. Attempt fetching the target page / feed / direct stream
+    let response: Response;
+    let finalUrl: string;
+    try {
+      ({ response, finalUrl } = await fetchRawWithRedirects(
+        initialValidated.toString(),
+        controller.signal,
+        'audio/*,video/*,application/rss+xml,application/xml,text/xml,text/html;q=0.8,application/octet-stream;q=0.9,*/*;q=0.5',
+      ));
+    } catch {
+      if (platformInfo) {
+        return {
+          status: 'metadata_only',
+          url: initialValidated.toString(),
+          title: oembedMeta?.title || `${platformInfo.platform} Link`,
+          artist: oembedMeta?.authorName ?? null,
+          album: null,
+          platform: platformInfo.platform,
+          artworkUrl: oembedMeta?.artworkUrl ?? null,
+          sourceNote: `${platformInfo.platform} · Protected stream`,
+          message: `${platformInfo.platform} does not expose a direct downloadable audio file for this link. Record tab audio or upload a local file instead.`,
+          candidates: [],
+        };
+      }
+      throw new UrlValidationError('Could not reach that link. Confirm the URL is public and try again.', 502);
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const isHtml = contentType.includes('text/html') || contentType.includes('application/xhtml');
+    const isFeed =
+      contentType.includes('rss+xml') ||
+      contentType.includes('atom+xml') ||
+      contentType.includes('application/xml') ||
+      contentType.includes('text/xml') ||
+      /\.(rss|xml)(?:[?#]|$)/i.test(finalUrl);
+
+    if (!isHtml && !isFeed) {
+      await response.body?.cancel();
+      return {
+        status: 'direct',
+        url: finalUrl,
+        title: oembedMeta?.title || extractLabelFromUrl(finalUrl),
+        artist: oembedMeta?.authorName ?? null,
+        album: null,
+        platform: platformInfo?.platform ?? null,
+        artworkUrl: oembedMeta?.artworkUrl ?? null,
+        sourceNote: 'Direct media file',
+        message: 'Direct audio/video stream ready to convert.',
+        candidates: [
+          {
+            url: finalUrl,
+            title: oembedMeta?.title || extractLabelFromUrl(finalUrl),
+            artist: oembedMeta?.authorName,
+            artworkUrl: oembedMeta?.artworkUrl ?? undefined,
+            availability: 'full',
+            sourceNote: 'Direct media file',
+            priority: 100,
+          },
+        ],
+      };
+    }
+
+    const bodyText = await readResponseTextCapped(response, MAX_TEXT_EXTRACT_BYTES);
+    const extracted = isFeed
+      ? extractMediaFromFeedXml(bodyText, finalUrl)
+      : extractMediaFromHtml(bodyText, finalUrl);
+
+    if (extracted.candidates.length > 1) {
+      return {
+        status: 'multi',
+        url: finalUrl,
+        title: oembedMeta?.title || extracted.pageTitle || extractLabelFromUrl(finalUrl),
+        artist: oembedMeta?.authorName || extracted.artist || null,
+        album: extracted.album ?? null,
+        platform: platformInfo?.platform ?? (isFeed ? 'Podcast RSS' : 'Web Page'),
+        artworkUrl: oembedMeta?.artworkUrl || extracted.artworkUrl || null,
+        sourceNote: isFeed ? 'Podcast RSS feed' : 'Embedded tracks found',
+        message: `Found ${extracted.candidates.length} playable audio items. Pick which ones to queue.`,
+        candidates: extracted.candidates,
+      };
+    }
+
+    if (extracted.candidates.length === 1) {
+      const only = extracted.candidates[0];
+      return {
+        status: 'direct',
+        url: only.url,
+        title: only.title || oembedMeta?.title || extracted.pageTitle || extractLabelFromUrl(only.url),
+        artist: only.artist || oembedMeta?.authorName || extracted.artist || null,
+        album: only.album || extracted.album || null,
+        platform: platformInfo?.platform ?? (isFeed ? 'Podcast RSS' : 'Web Page'),
+        artworkUrl: only.artworkUrl || oembedMeta?.artworkUrl || extracted.artworkUrl || null,
+        sourceNote: only.sourceNote,
+        message: 'Embedded audio stream found and ready to convert.',
+        candidates: extracted.candidates,
+      };
+    }
+
+    if (platformInfo) {
+      return {
+        status: 'metadata_only',
+        url: initialValidated.toString(),
+        title: oembedMeta?.title || extracted.pageTitle || `${platformInfo.platform} Link`,
+        artist: oembedMeta?.authorName || extracted.artist || null,
+        album: null,
+        platform: platformInfo.platform,
+        artworkUrl: oembedMeta?.artworkUrl || extracted.artworkUrl || null,
+        sourceNote: `${platformInfo.platform} · Protected stream`,
+        message: `${platformInfo.platform} protects full tracks behind streaming playback instead of exposing a direct downloadable file. Record tab audio or upload a local file instead.`,
+        candidates: [],
+      };
+    }
+
+    return {
+      status: 'metadata_only',
+      url: finalUrl,
+      title: extracted.pageTitle || extractLabelFromUrl(finalUrl),
+      artist: extracted.artist || null,
+      album: null,
+      platform: 'Web Page',
+      artworkUrl: extracted.artworkUrl || null,
+      sourceNote: 'No direct audio found',
+      message: 'No directly downloadable audio or video stream was found on this web page. Try Record tab audio or upload a local file.',
+      candidates: [],
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+/**
+ * Safely resolve direct media links, HTML pages with embedded audio/video, RSS podcast feeds,
+ * Apple Music / Deezer official 30s previews, and streaming platform metadata.
+ */
+async function fetchWithValidatedRedirects(rawUrl: string, signal: AbortSignal): Promise<ResolvedMediaStream> {
+  const initialValidated = await validateRemoteMediaUrl(rawUrl);
+
+  const applePreview = await resolveAppleMusicPreview(initialValidated, signal);
+  if (applePreview) {
+    const { response, finalUrl } = await fetchRawWithRedirects(
+      applePreview.previewUrl,
+      signal,
+      'audio/*,application/octet-stream;q=0.9,*/*;q=0.5',
+    );
+    return {
+      response,
+      finalUrl,
+      extractedTitle: applePreview.title,
+      extractedArtist: applePreview.artist,
+      extractedAlbum: applePreview.album,
+      extractedArtwork: applePreview.artworkUrl,
+      platform: 'Apple Music',
+      availability: 'preview',
+      sourceNote: 'Official 30s preview · Apple Music',
+    };
+  }
+
+  const deezerPreview = await resolveDeezerPreview(initialValidated, signal);
+  if (deezerPreview) {
+    const { response, finalUrl } = await fetchRawWithRedirects(
+      deezerPreview.previewUrl,
+      signal,
+      'audio/*,application/octet-stream;q=0.9,*/*;q=0.5',
+    );
+    return {
+      response,
+      finalUrl,
+      extractedTitle: deezerPreview.title,
+      extractedArtist: deezerPreview.artist,
+      extractedAlbum: deezerPreview.album,
+      extractedArtwork: deezerPreview.artworkUrl,
+      platform: 'Deezer',
+      availability: 'preview',
+      sourceNote: 'Official 30s preview · Deezer',
+    };
+  }
+
+  const platformInfo = getPlatformOEmbedUrl(initialValidated);
+  const oembedMeta = platformInfo?.oembedUrl
+    ? await fetchPlatformOEmbedMeta(platformInfo.oembedUrl, signal)
+    : null;
+
+  let response: Response;
+  let finalUrl: string;
+  try {
+    ({ response, finalUrl } = await fetchRawWithRedirects(
+      initialValidated.toString(),
+      signal,
+      'audio/*,video/*,application/rss+xml,application/xml,text/xml,text/html;q=0.8,application/octet-stream;q=0.9,*/*;q=0.5',
+    ));
+  } catch (err) {
+    if (platformInfo) {
+      const named = oembedMeta?.title
+        ? `“${oembedMeta.title}”${oembedMeta.authorName ? ` by ${oembedMeta.authorName}` : ''} (${platformInfo.platform})`
+        : platformInfo.platform;
+      throw new UrlValidationError(
+        `${named} does not expose a direct public audio download. Use Record tab audio or upload a local file.`,
+        422,
+      );
+    }
+    throw err;
+  }
+
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const isHtml = contentType.includes('text/html') || contentType.includes('application/xhtml');
+  const isFeed =
+    contentType.includes('rss+xml') ||
+    contentType.includes('atom+xml') ||
+    contentType.includes('application/xml') ||
+    contentType.includes('text/xml') ||
+    /\.(rss|xml)(?:[?#]|$)/i.test(finalUrl);
+
+  if (isHtml || isFeed) {
+    const bodyText = await readResponseTextCapped(response, MAX_TEXT_EXTRACT_BYTES);
+    const extracted = isFeed
+      ? extractMediaFromFeedXml(bodyText, finalUrl)
+      : extractMediaFromHtml(bodyText, finalUrl);
+
+    for (const candidate of extracted.candidates.slice(0, 3)) {
+      try {
+        const mediaFetch = await fetchRawWithRedirects(
+          candidate.url,
+          signal,
+          'audio/*,video/*,application/octet-stream;q=0.9,*/*;q=0.5',
+        );
+        const mediaType = (mediaFetch.response.headers.get('content-type') || '').toLowerCase();
+        if (mediaType.includes('text/html') || mediaType.includes('application/xhtml')) {
+          await mediaFetch.response.body?.cancel();
+          continue;
+        }
+        return {
+          response: mediaFetch.response,
+          finalUrl: mediaFetch.finalUrl,
+          extractedTitle: candidate.title || oembedMeta?.title || extracted.pageTitle || undefined,
+          extractedArtist: candidate.artist || oembedMeta?.authorName || extracted.artist || undefined,
+          extractedAlbum: candidate.album || extracted.album || undefined,
+          extractedArtwork: candidate.artworkUrl || oembedMeta?.artworkUrl || extracted.artworkUrl || null,
+          platform: platformInfo?.platform ?? (isFeed ? 'Podcast RSS' : 'Web Page'),
+          availability: 'full',
+          sourceNote: candidate.sourceNote,
+        };
+      } catch {
+        // try next extracted media candidate
+      }
+    }
+
+    if (platformInfo) {
+      const displayTitle = oembedMeta?.title || extracted.pageTitle;
+      const label = displayTitle
+        ? `Found “${displayTitle}”${oembedMeta?.authorName ? ` by ${oembedMeta.authorName}` : ''} on ${platformInfo.platform}, but ${platformInfo.platform}`
+        : platformInfo.platform;
+      throw new UrlValidationError(
+        `${label} protects full tracks behind streaming playback. Use Record tab audio or upload a local file instead.`,
+        422,
+      );
+    }
+
+    throw new UrlValidationError(
+      'No directly downloadable audio or video stream was found on that web page. Try Record tab audio or upload a local file.',
+      422,
+    );
+  }
+
+  return {
+    response,
+    finalUrl,
+    extractedTitle: oembedMeta?.title,
+    extractedArtist: oembedMeta?.authorName,
+    extractedArtwork: oembedMeta?.artworkUrl ?? null,
+    platform: platformInfo?.platform ?? null,
+    availability: 'full',
+  };
 }
 
 /**
@@ -341,14 +816,25 @@ async function downloadRemoteToTemp(
   destPath: string,
   signal: AbortSignal,
   onProgress?: (downloaded: number, total: number | null) => void,
-): Promise<{ sizeBytes: number; finalUrl: string }> {
+): Promise<{
+  sizeBytes: number;
+  finalUrl: string;
+  extractedTitle?: string;
+  extractedArtist?: string;
+  extractedAlbum?: string;
+  extractedArtwork?: string | null;
+  platform?: string | null;
+  availability?: MediaAvailability;
+  sourceNote?: string;
+}> {
   const timeoutController = new AbortController();
   const timeoutId = setTimeout(() => timeoutController.abort(), DOWNLOAD_TIMEOUT_MS);
   const onParentAbort = () => timeoutController.abort();
   signal.addEventListener('abort', onParentAbort, { once: true });
 
   try {
-    const { response, finalUrl } = await fetchWithValidatedRedirects(rawUrl, timeoutController.signal);
+    const resolved = await fetchWithValidatedRedirects(rawUrl, timeoutController.signal);
+    const { response, finalUrl } = resolved;
     const contentLengthHeader = response.headers.get('content-length');
     const totalBytes = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : null;
     if (totalBytes && totalBytes > MAX_MEDIA_BYTES) {
@@ -374,7 +860,17 @@ async function downloadRemoteToTemp(
     });
 
     await pipeline(nodeStream, writeStream);
-    return { sizeBytes: downloaded, finalUrl };
+    return {
+      sizeBytes: downloaded,
+      finalUrl,
+      extractedTitle: resolved.extractedTitle,
+      extractedArtist: resolved.extractedArtist,
+      extractedAlbum: resolved.extractedAlbum,
+      extractedArtwork: resolved.extractedArtwork,
+      platform: resolved.platform,
+      availability: resolved.availability,
+      sourceNote: resolved.sourceNote,
+    };
   } catch (err) {
     fs.rm(destPath, { force: true }, () => {});
     if (signal.aborted) {
@@ -384,7 +880,7 @@ async function downloadRemoteToTemp(
       throw err;
     }
     if (timeoutController.signal.aborted) {
-      throw new UrlValidationError('Downloading that link timed out. Try a faster direct mirror or upload the file locally.', 504);
+      throw new UrlValidationError('Downloading that link timed out. Try a faster mirror or upload the file locally.', 504);
     }
     throw new UrlValidationError('Could not download media from that link. Confirm the URL is reachable and public.', 502);
   } finally {
@@ -471,9 +967,18 @@ export async function probeRemoteUrl(rawUrl: string): Promise<ProbeMetadata> {
   const tempPath = resolveConfinedPath(UPLOADS_DIR, `probe-${crypto.randomUUID()}.bin`);
   const controller = new AbortController();
   try {
-    const { finalUrl } = await downloadRemoteToTemp(rawUrl, tempPath, controller.signal);
-    const meta = await probeLocalFile(tempPath, finalUrl, 'url');
-    return meta;
+    const resolved = await downloadRemoteToTemp(rawUrl, tempPath, controller.signal);
+    const meta = await probeLocalFile(tempPath, resolved.finalUrl, 'url');
+    return {
+      ...meta,
+      title: resolved.extractedTitle || meta.title,
+      artist: resolved.extractedArtist ?? null,
+      album: resolved.extractedAlbum ?? null,
+      platform: resolved.platform ?? null,
+      artworkUrl: resolved.extractedArtwork ?? null,
+      availability: resolved.availability ?? 'full',
+      sourceLabel: resolved.sourceNote || meta.sourceLabel,
+    };
   } finally {
     fs.rm(tempPath, { force: true }, () => {});
   }
@@ -668,6 +1173,11 @@ function createJobRecord(
     phase: 'queued',
     progressPct: 0,
     title: opts.title || title,
+    artist: opts.artist || null,
+    album: opts.album || null,
+    platform: null,
+    artworkUrl: null,
+    availability: 'full',
     outputFilename: sanitizeDownloadFilename(opts.title || title, spec.extension),
     format: opts.format,
     qualityId: preset.id,
@@ -711,7 +1221,7 @@ export function startUrlConversionJob(rawUrl: string, rawOpts: Partial<ConvertRe
     job.inputPath = tempInput;
     job.cleanupInput = true;
     try {
-      const { sizeBytes, finalUrl } = await downloadRemoteToTemp(
+      const resolved = await downloadRemoteToTemp(
         rawUrl,
         tempInput,
         job.abortController!.signal,
@@ -726,11 +1236,24 @@ export function startUrlConversionJob(rawUrl: string, rawOpts: Partial<ConvertRe
           emitJob(job);
         },
       );
-      job.sourceSizeBytes = sizeBytes;
-      job.sourceLabel = finalUrl;
+      job.sourceSizeBytes = resolved.sizeBytes;
+      job.sourceLabel = resolved.sourceNote || resolved.finalUrl;
+      if (resolved.extractedTitle && !opts.title) {
+        job.title = resolved.extractedTitle;
+      }
+      if (resolved.extractedArtist) job.artist = resolved.extractedArtist;
+      if (resolved.extractedAlbum) job.album = resolved.extractedAlbum;
+      if (resolved.extractedArtwork) job.artworkUrl = resolved.extractedArtwork;
+      if (resolved.platform) job.platform = resolved.platform;
+      if (resolved.availability) job.availability = resolved.availability;
       job.progressPct = 49;
       emitJob(job);
-      await executeConversionJob(job, opts);
+      await executeConversionJob(job, {
+        ...opts,
+        title: opts.title || resolved.extractedTitle || '',
+        artist: opts.artist || resolved.extractedArtist || '',
+        album: opts.album || resolved.extractedAlbum || '',
+      });
     } catch (err) {
       if (job.phase === 'cancelled') return;
       job.phase = 'error';
@@ -786,10 +1309,14 @@ export function startUploadedFileConversionJob(
   tempInputPath: string,
   originalFilename: string,
   rawOpts: Partial<ConvertRequestOptions>,
+  sourceKind: 'file' | 'recording' = 'file',
 ): ServerJobSnapshot {
   const opts = normalizeConvertOptions(rawOpts);
-  const titleFromFile = path.basename(originalFilename).replace(/\.[^.]{1,8}$/, '') || 'Uploaded audio';
-  const job = createJobRecord('file', originalFilename, titleFromFile, opts);
+  const titleFromFile =
+    path.basename(originalFilename).replace(/\.[^.]{1,8}$/, '') ||
+    (sourceKind === 'recording' ? 'Recorded audio' : 'Uploaded audio');
+  const job = createJobRecord(sourceKind, originalFilename, titleFromFile, opts);
+  job.platform = sourceKind === 'recording' ? 'Browser Recorder' : null;
   job.inputPath = tempInputPath;
   job.cleanupInput = true;
   job.phase = 'converting';

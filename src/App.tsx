@@ -23,7 +23,16 @@ import {
   saveHistory,
   savePreferences,
 } from './utils/history';
-import type { AppView, HistoryRecord, QueueItem, ServerJobSnapshot } from './types/audio';
+import type {
+  AppView,
+  ComposerMode,
+  DiscoveredTrack,
+  HistoryRecord,
+  InspectLinkResponse,
+  QueueItem,
+  ServerJobSnapshot,
+} from './types/audio';
+import type { RecorderSource } from './components/AudioRecorderPanel';
 
 function makeLocalId(): string {
   return `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -35,6 +44,8 @@ function buildOptionsHeader(options: ConversionOptions): string {
 
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('converter');
+  const [composerMode, setComposerMode] = useState<ComposerMode>('links');
+  const [recordPrefill, setRecordPrefill] = useState<{ title?: string; source?: RecorderSource }>({});
   const [options, setOptions] = useState<ConversionOptions>(() => loadPreferences());
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [history, setHistory] = useState<HistoryRecord[]>(() => loadHistory());
@@ -100,6 +111,11 @@ export default function App() {
             ...item,
             serverJobId: snap.id,
             title: snap.title || item.title,
+            artist: snap.artist ?? item.artist,
+            album: snap.album ?? item.album,
+            platform: snap.platform ?? item.platform,
+            artworkUrl: snap.artworkUrl ?? item.artworkUrl,
+            availability: snap.availability ?? item.availability,
             phase: snap.phase === 'queued' ? 'downloading' : snap.phase,
             progressPct: snap.progressPct,
             downloadedBytes: snap.downloadedBytes,
@@ -125,6 +141,10 @@ export default function App() {
         const record: HistoryRecord = {
           id: snap.id,
           title: snap.title,
+          artist: snap.artist ?? existingItem?.artist ?? null,
+          platform: snap.platform ?? existingItem?.platform ?? null,
+          artworkUrl: snap.artworkUrl ?? existingItem?.artworkUrl ?? null,
+          availability: snap.availability ?? existingItem?.availability,
           sourceKind: existingItem?.sourceKind ?? snap.sourceKind,
           sourceUrl: existingItem?.sourceUrl,
           sampleId: existingItem?.sampleId,
@@ -216,12 +236,13 @@ export default function App() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ sampleId: item.sampleId, options: item.options }),
           });
-        } else if (item.sourceKind === 'file' && item.file) {
+        } else if ((item.sourceKind === 'file' || item.sourceKind === 'recording') && item.file) {
           res = await fetch('/api/convert/upload', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/octet-stream',
               'X-File-Name': encodeURIComponent(item.file.name),
+              'X-Source-Kind': item.sourceKind,
               'X-Conversion-Options': buildOptionsHeader(item.options),
             },
             body: item.file,
@@ -314,6 +335,182 @@ export default function App() {
     },
     [options, showNotice],
   );
+
+  const handleQueueInspectedLink = useCallback(
+    (info: InspectLinkResponse) => {
+      const item: QueueItem = {
+        localId: makeLocalId(),
+        serverJobId: null,
+        sourceKind: 'url',
+        sourceUrl: info.url,
+        externalUrl: info.url,
+        title: options.title || info.title || extractLabelFromUrl(info.url),
+        artist: info.artist,
+        album: info.album,
+        platform: info.platform,
+        artworkUrl: info.artworkUrl,
+        availability: info.status === 'preview' ? 'preview' : 'full',
+        sourceLabel: info.sourceNote || info.url,
+        sourceSizeBytes: null,
+        durationSec: info.status === 'preview' ? 30 : null,
+        sampleRate: null,
+        channels: null,
+        options: {
+          ...options,
+          artist: options.artist || info.artist || '',
+          album: options.album || info.album || '',
+        },
+        phase: 'queued',
+        progressPct: 0,
+        downloadedBytes: 0,
+        totalBytes: null,
+        outputFilename: null,
+        outputSizeBytes: null,
+        elapsedMs: null,
+        realtimeSpeed: null,
+        error: null,
+        downloadUrl: null,
+        streamUrl: null,
+        createdAt: Date.now(),
+        completedAt: null,
+      };
+      setQueue((prev) => [item, ...prev]);
+      showNotice(
+        info.status === 'preview'
+          ? `Queued 30s official preview as ${FORMAT_BY_ID[options.format].shortLabel}`
+          : `Queued '${item.title}' as ${FORMAT_BY_ID[options.format].shortLabel}`,
+      );
+    },
+    [options, showNotice],
+  );
+
+  const handleAddMetadataOnlyItem = useCallback(
+    (info: InspectLinkResponse) => {
+      const item: QueueItem = {
+        localId: makeLocalId(),
+        serverJobId: null,
+        sourceKind: 'url',
+        sourceUrl: info.url,
+        externalUrl: info.url,
+        title: info.title || extractLabelFromUrl(info.url),
+        artist: info.artist,
+        album: info.album,
+        platform: info.platform,
+        artworkUrl: info.artworkUrl,
+        availability: 'metadata_only',
+        statusNote: info.message || 'This platform protects full tracks behind streaming playback.',
+        sourceLabel: info.sourceNote || info.url,
+        sourceSizeBytes: null,
+        durationSec: null,
+        sampleRate: null,
+        channels: null,
+        options: { ...options },
+        phase: 'metadata_only',
+        progressPct: 0,
+        downloadedBytes: 0,
+        totalBytes: null,
+        outputFilename: null,
+        outputSizeBytes: null,
+        elapsedMs: null,
+        realtimeSpeed: null,
+        error: null,
+        downloadUrl: null,
+        streamUrl: null,
+        createdAt: Date.now(),
+        completedAt: null,
+      };
+      setQueue((prev) => [item, ...prev]);
+      showNotice(`Saved '${item.title}' as metadata-only card`);
+    },
+    [options, showNotice],
+  );
+
+  const handleQueueDiscoveredTracks = useCallback(
+    (tracks: DiscoveredTrack[], parent: InspectLinkResponse) => {
+      const nextItems: QueueItem[] = tracks.map((track) => ({
+        localId: makeLocalId(),
+        serverJobId: null,
+        sourceKind: 'url',
+        sourceUrl: track.url,
+        title: track.title || extractLabelFromUrl(track.url),
+        artist: track.artist || parent.artist,
+        album: track.album || parent.album,
+        platform: parent.platform,
+        artworkUrl: track.artworkUrl || parent.artworkUrl,
+        availability: track.availability ?? 'full',
+        sourceLabel: track.sourceNote || parent.title,
+        sourceSizeBytes: null,
+        durationSec: null,
+        sampleRate: null,
+        channels: null,
+        options: {
+          ...options,
+          artist: options.artist || track.artist || parent.artist || '',
+          album: options.album || track.album || parent.album || '',
+        },
+        phase: 'queued',
+        progressPct: 0,
+        downloadedBytes: 0,
+        totalBytes: null,
+        outputFilename: null,
+        outputSizeBytes: null,
+        elapsedMs: null,
+        realtimeSpeed: null,
+        error: null,
+        downloadUrl: null,
+        streamUrl: null,
+        createdAt: Date.now(),
+        completedAt: null,
+      }));
+      setQueue((prev) => [...nextItems, ...prev]);
+      showNotice(`Queued ${nextItems.length} track${nextItems.length === 1 ? '' : 's'} as ${FORMAT_BY_ID[options.format].shortLabel}`);
+    },
+    [options, showNotice],
+  );
+
+  const handleSubmitRecording = useCallback(
+    (blob: Blob, filename: string, title: string) => {
+      const file = new File([blob], filename, { type: blob.type || 'audio/webm' });
+      const item: QueueItem = {
+        localId: makeLocalId(),
+        serverJobId: null,
+        sourceKind: 'recording',
+        file,
+        title,
+        platform: 'Browser Recorder',
+        sourceLabel: filename,
+        sourceSizeBytes: file.size,
+        durationSec: null,
+        sampleRate: null,
+        channels: null,
+        options: { ...options, title },
+        phase: 'queued',
+        progressPct: 0,
+        downloadedBytes: 0,
+        totalBytes: file.size,
+        outputFilename: null,
+        outputSizeBytes: null,
+        elapsedMs: null,
+        realtimeSpeed: null,
+        error: null,
+        downloadUrl: null,
+        streamUrl: null,
+        createdAt: Date.now(),
+        completedAt: null,
+      };
+      setQueue((prev) => [item, ...prev]);
+      setActiveView('converter');
+      showNotice(`Queued recording '${title}' as ${FORMAT_BY_ID[options.format].shortLabel}`);
+    },
+    [options, showNotice],
+  );
+
+  const handleRecordWithPrefill = useCallback((title: string) => {
+    setRecordPrefill({ title, source: 'tab' });
+    setComposerMode('record');
+    setActiveView('converter');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   const handleQueueFiles = useCallback(
     (files: File[]) => {
@@ -586,7 +783,7 @@ export default function App() {
         ref={fileInputRef}
         type="file"
         multiple
-        accept="audio/*,video/*,.mp3,.wav,.flac,.m4a,.ogg,.opus,.aac,.aiff,.mp4,.webm,.mov,.mkv"
+        accept="audio/*,video/*,.mp3,.wav,.flac,.m4a,.ogg,.opus,.aac,.aiff,.mp4,.webm,.mov,.mkv,.avi,.m4v"
         className="sr-only"
         aria-label="Choose audio or video files to convert"
         onChange={(e) => {
@@ -601,12 +798,21 @@ export default function App() {
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_340px] items-start">
             <div className="min-w-0 space-y-5">
               <LinkComposer
+                mode={composerMode}
+                onModeChange={setComposerMode}
                 options={options}
+                prefillRecordTitle={recordPrefill.title}
+                preferredRecordSource={recordPrefill.source}
                 onFormatChange={handleFormatChange}
                 onQueueUrls={handleQueueUrls}
+                onQueueInspectedLink={handleQueueInspectedLink}
+                onQueueDiscoveredTracks={handleQueueDiscoveredTracks}
+                onAddMetadataOnlyItem={handleAddMetadataOnlyItem}
                 onQueueFiles={handleQueueFiles}
+                onSubmitRecording={handleSubmitRecording}
                 onQueueSamples={handleQueueSamples}
                 onBrowseFiles={() => fileInputRef.current?.click()}
+                onRecordFromInspect={handleRecordWithPrefill}
               />
 
               <WaveformPlayer
@@ -630,6 +836,8 @@ export default function App() {
                 onMoveItem={handleMoveItem}
                 onChangeItemFormat={handleChangeItemFormat}
                 onPlayItem={handlePlayQueueItem}
+                onRecordForItem={(item) => handleRecordWithPrefill(item.title)}
+                onUploadFile={() => fileInputRef.current?.click()}
                 onQueueDemoSamples={() => handleQueueSamples(SAMPLE_CLIPS)}
               />
             </div>
@@ -672,8 +880,8 @@ export default function App() {
 
       <footer className="border-t border-[#DDE1E6] bg-white">
         <div className="mx-auto flex max-w-[1280px] flex-col gap-1 px-4 sm:px-8 py-4 text-[12px] text-[#5A6472] sm:flex-row sm:items-center sm:justify-between">
-          <span>Sounddrop — Direct media link downloader &amp; multi-format audio converter</span>
-          <span>Supports MP3 · WAV · FLAC · M4A · ALAC · OGG · Opus · Up to 100 MB per file</span>
+          <span>Sounddrop — Multi-format audio converter for direct links, web pages &amp; RSS feeds</span>
+          <span>MP3 · WAV · FLAC · M4A · ALAC · OGG · Opus · Up to 100 MB per file</span>
         </div>
       </footer>
 

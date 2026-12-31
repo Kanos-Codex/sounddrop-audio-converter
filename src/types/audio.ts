@@ -1,6 +1,8 @@
 import type { AudioFormatId, ConversionOptions } from '../shared/formats';
 
-export type SourceKind = 'url' | 'sample' | 'file';
+export type SourceKind = 'url' | 'sample' | 'file' | 'recording';
+
+export type MediaAvailability = 'full' | 'preview' | 'metadata_only';
 
 export type JobPhase =
   | 'queued'
@@ -8,9 +10,34 @@ export type JobPhase =
   | 'probing'
   | 'downloading'
   | 'converting'
+  | 'metadata_only'
   | 'done'
   | 'error'
   | 'cancelled';
+
+export interface DiscoveredTrack {
+  url: string;
+  title?: string;
+  artist?: string;
+  album?: string;
+  artworkUrl?: string;
+  durationLabel?: string;
+  availability?: MediaAvailability;
+  sourceNote: string;
+}
+
+export interface InspectLinkResponse {
+  status: 'direct' | 'preview' | 'multi' | 'metadata_only';
+  url: string;
+  title: string;
+  artist: string | null;
+  album: string | null;
+  platform: string | null;
+  artworkUrl: string | null;
+  sourceNote: string | null;
+  message: string | null;
+  candidates: DiscoveredTrack[];
+}
 
 export interface ProbeMetadata {
   title: string;
@@ -23,6 +50,11 @@ export interface ProbeMetadata {
   sourceBitrateKbps: number | null;
   sizeBytes: number | null;
   formatName: string | null;
+  artworkUrl?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  platform?: string | null;
+  availability?: MediaAvailability;
 }
 
 export interface ServerJobSnapshot {
@@ -30,6 +62,11 @@ export interface ServerJobSnapshot {
   phase: 'queued' | 'downloading' | 'converting' | 'done' | 'error' | 'cancelled';
   progressPct: number;
   title: string;
+  artist?: string | null;
+  album?: string | null;
+  platform?: string | null;
+  artworkUrl?: string | null;
+  availability?: MediaAvailability;
   outputFilename: string;
   format: AudioFormatId;
   qualityId: string;
@@ -57,9 +94,16 @@ export interface QueueItem {
   serverJobId: string | null;
   sourceKind: SourceKind;
   sourceUrl?: string;
+  externalUrl?: string;
   sampleId?: string;
   file?: File;
   title: string;
+  artist?: string | null;
+  album?: string | null;
+  platform?: string | null;
+  artworkUrl?: string | null;
+  availability?: MediaAvailability;
+  statusNote?: string | null;
   sourceLabel: string;
   sourceSizeBytes: number | null;
   durationSec: number | null;
@@ -84,6 +128,10 @@ export interface QueueItem {
 export interface HistoryRecord {
   id: string;
   title: string;
+  artist?: string | null;
+  platform?: string | null;
+  artworkUrl?: string | null;
+  availability?: MediaAvailability;
   sourceKind: SourceKind;
   sourceUrl?: string;
   sampleId?: string;
@@ -104,3 +152,4 @@ export interface HistoryRecord {
 }
 
 export type AppView = 'converter' | 'formats' | 'history';
+export type ComposerMode = 'links' | 'record' | 'files';

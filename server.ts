@@ -16,6 +16,7 @@ import {
   ensureSampleAudioFile,
   getJobFileInfo,
   getJobSnapshot,
+  inspectRemoteUrl,
   probeRemoteUrl,
   startSampleConversionJob,
   startUploadedFileConversionJob,
@@ -134,6 +135,16 @@ async function createApp() {
   // JSON parser for metadata / URL conversion routes (keep body limit tight)
   const jsonParser = express.json({ limit: '64kb' });
 
+  app.post('/api/inspect', jsonParser, async (req, res) => {
+    try {
+      const url = typeof req.body?.url === 'string' ? req.body.url : '';
+      const result = await inspectRemoteUrl(url);
+      res.json(result);
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
   app.post('/api/probe', jsonParser, async (req, res) => {
     try {
       const url = typeof req.body?.url === 'string' ? req.body.url : '';
@@ -227,7 +238,9 @@ async function createApp() {
         return;
       }
       try {
-        const snapshot = startUploadedFileConversionJob(tempPath, decodedName, parsedOpts);
+        const rawSourceKind = req.headers['x-source-kind'];
+        const sourceKind: 'file' | 'recording' = rawSourceKind === 'recording' ? 'recording' : 'file';
+        const snapshot = startUploadedFileConversionJob(tempPath, decodedName, parsedOpts, sourceKind);
         res.status(202).json(snapshot);
       } catch (err) {
         fs.rm(tempPath, { force: true }, () => {});

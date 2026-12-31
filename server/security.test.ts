@@ -34,18 +34,19 @@ test('blocks loopback, unique local, link-local, and mapped-private IPv6 address
   assert.equal(isBlockedIp('2606:2800:220:1:248:1893:25c8:1946'), false);
 });
 
-test('parseAndValidateUrlSyntax rejects unsafe schemes, credentials, localhost, and streaming pages', () => {
+test('parseAndValidateUrlSyntax rejects unsafe schemes, credentials, and localhost while allowing public platform links for inspection', () => {
   assert.throws(() => parseAndValidateUrlSyntax(''), UrlValidationError);
   assert.throws(() => parseAndValidateUrlSyntax('file:///etc/passwd'), UrlValidationError);
   assert.throws(() => parseAndValidateUrlSyntax('https://user:pass@example.com/a.mp3'), UrlValidationError);
   assert.throws(() => parseAndValidateUrlSyntax('http://localhost:3000/test.mp3'), UrlValidationError);
   assert.throws(() => parseAndValidateUrlSyntax('http://127.0.0.1/test.mp3'), UrlValidationError);
   assert.throws(() => parseAndValidateUrlSyntax('http://169.254.169.254/latest/meta-data'), UrlValidationError);
-  assert.throws(() => parseAndValidateUrlSyntax('https://www.youtube.com/watch?v=abc123'), /YouTube/);
-  assert.throws(() => parseAndValidateUrlSyntax('https://open.spotify.com/track/123'), /Spotify/);
 
   assert.equal(checkStreamingPlatformHost('www.soundcloud.com'), 'SoundCloud');
   assert.equal(checkStreamingPlatformHost('cdn.example.org'), null);
+
+  const yt = parseAndValidateUrlSyntax('https://www.youtube.com/watch?v=abc123');
+  assert.equal(yt.hostname, 'www.youtube.com');
 
   const ok = parseAndValidateUrlSyntax('https://cdn.example.org/music/demo.mp3');
   assert.equal(ok.hostname, 'cdn.example.org');

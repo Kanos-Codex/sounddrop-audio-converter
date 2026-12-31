@@ -117,14 +117,6 @@ export function parseAndValidateUrlSyntax(rawUrl: string): URL {
     throw new UrlValidationError('Local or internal network addresses cannot be fetched.');
   }
 
-  const platform = checkStreamingPlatformHost(host);
-  if (platform) {
-    throw new UrlValidationError(
-      `${platform} web pages do not expose direct audio files. Paste a direct media link (.mp3, .wav, .flac, .m4a, .ogg, .mp4), upload a local file, or try one of the studio reference links.`,
-      422,
-    );
-  }
-
   if (net.isIP(host) && isBlockedIp(host)) {
     throw new UrlValidationError('Private or loopback IP addresses are blocked for security.');
   }

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Download, Play, RotateCw, Search, Trash2 } from 'lucide-react';
+import { Download, Music2, Play, RotateCw, Search, Trash2 } from 'lucide-react';
 import {
   AUDIO_FORMATS,
   FORMAT_BY_ID,
@@ -11,6 +11,34 @@ import {
 } from '../shared/formats';
 import { filterHistoryRecords } from '../utils/history';
 import type { HistoryRecord } from '../types/audio';
+
+function HistoryThumb({ artworkUrl, title }: { artworkUrl?: string | null; title: string }) {
+  const [failed, setFailed] = useState(false);
+  if (artworkUrl && !failed) {
+    return (
+      <img
+        src={artworkUrl}
+        alt=""
+        referrerPolicy="no-referrer"
+        onError={() => setFailed(true)}
+        className="h-9 w-9 shrink-0 rounded border border-[#DDE1E6] object-cover"
+      />
+    );
+  }
+  const initial = title.trim().slice(0, 1).toUpperCase();
+  return (
+    <div
+      className="flex h-9 w-9 shrink-0 items-center justify-center rounded border border-[#DDE1E6] bg-[#F5F6F7] text-[#5A6472]"
+      aria-hidden="true"
+    >
+      {initial ? (
+        <span className="font-display text-[12px] font-semibold">{initial}</span>
+      ) : (
+        <Music2 className="h-3.5 w-3.5" />
+      )}
+    </div>
+  );
+}
 
 interface HistoryViewProps {
   records: HistoryRecord[];
@@ -150,9 +178,22 @@ export function HistoryView({
                 return (
                   <tr key={rec.id} className="hover:bg-[#FAFBFB]">
                     <td className="px-5 py-3.5">
-                      <div className="font-medium text-[#14171C]">{rec.title}</div>
-                      <div className="truncate max-w-[300px] text-[12px] text-[#5A6472]">
-                        {rec.outputFilename} · {new Date(rec.completedAt).toLocaleString()}
+                      <div className="flex items-center gap-3">
+                        <HistoryThumb artworkUrl={rec.artworkUrl} title={rec.title} />
+                        <div className="min-w-0">
+                          <div className="font-medium text-[#14171C] truncate max-w-[260px]">{rec.title}</div>
+                          <div className="truncate max-w-[300px] text-[12px] text-[#5A6472]">
+                            {[
+                              rec.artist,
+                              rec.platform,
+                              rec.availability === 'preview' ? 'Official 30s preview' : null,
+                              rec.sourceKind === 'recording' ? 'Recording' : null,
+                              new Date(rec.completedAt).toLocaleString(),
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        </div>
                       </div>
                     </td>
                     <td className="px-4 py-3.5 whitespace-nowrap">
