@@ -9,6 +9,7 @@ import {
   Mic,
   Music2,
   Search,
+  Shuffle,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -24,6 +25,13 @@ import {
   type ConversionOptions,
   type SampleClip,
 } from '../shared/formats';
+import {
+  EXAMPLE_LINK_POOL,
+  buildRandomPlaceholder,
+  pickRandomBatchUrls,
+  pickRandomExampleLinks,
+  type ExampleLink,
+} from '../shared/exampleLinks';
 import type { ComposerMode, DiscoveredTrack, InspectLinkResponse } from '../types/audio';
 import { AudioRecorderPanel, type RecorderSource } from './AudioRecorderPanel';
 import { TrackPickerDrawer } from './TrackPickerDrawer';
@@ -93,8 +101,41 @@ export function LinkComposer({
   const [inspectArtError, setInspectArtError] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [stagedFiles, setStagedFiles] = useState<File[]>([]);
+  const [exampleLinks, setExampleLinks] = useState<ExampleLink[]>(() =>
+    pickRandomExampleLinks(EXAMPLE_LINK_POOL, 4),
+  );
+  const [placeholderText, setPlaceholderText] = useState<string>(() =>
+    buildRandomPlaceholder(EXAMPLE_LINK_POOL),
+  );
 
   const localDropInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleShuffleExamples = () => {
+    setExampleLinks((prev) =>
+      pickRandomExampleLinks(
+        EXAMPLE_LINK_POOL,
+        4,
+        Math.random,
+        prev.map((item) => item.id),
+      ),
+    );
+    setPlaceholderText(buildRandomPlaceholder(EXAMPLE_LINK_POOL));
+  };
+
+  const handleUseExample = (url: string) => {
+    setLinkInput(url);
+    setInputError(null);
+    setInspectError(null);
+    setInspection(null);
+  };
+
+  const handleFillRandomBatch = () => {
+    const batch = pickRandomBatchUrls(EXAMPLE_LINK_POOL, 3);
+    setLinkInput(batch.join('\n'));
+    setInputError(null);
+    setInspectError(null);
+    setInspection(null);
+  };
 
   const parsed = useMemo(() => parseBatchLinks(linkInput), [linkInput]);
   const activeFormat = FORMAT_BY_ID[options.format];
@@ -340,7 +381,7 @@ export function LinkComposer({
                   void handleSubmit();
                 }
               }}
-              placeholder={'https://example.com/track-one.mp3\nhttps://example.com/podcast-feed.xml'}
+              placeholder={placeholderText}
               className="min-h-[96px] w-full resize-y rounded-md border border-[#C7CDD6] bg-[#FAFBFB] px-3.5 py-2.5 font-mono text-[13px] leading-relaxed text-[#14171C] placeholder:text-[#7A8494] focus:border-[#C73A12] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#C73A12]/15"
             />
 
@@ -532,8 +573,57 @@ export function LinkComposer({
             </div>
           )}
 
-          {/* Built-in real studio reference clips */}
+          {/* Random live example links refreshed on every visit */}
           <div className="mt-5 border-t border-[#EEF0F3] pt-4">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[12px] font-medium text-[#4B5563]">
+                Random example links (click to load into the box)
+              </span>
+              <div className="flex items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleFillRandomBatch}
+                  className="text-[12px] font-medium text-[#4B5563] whitespace-nowrap hover:text-[#14171C] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C73A12]"
+                >
+                  Fill 3-link batch
+                </button>
+                <button
+                  type="button"
+                  onClick={handleShuffleExamples}
+                  className="inline-flex items-center gap-1 text-[12px] font-semibold text-[#C73A12] whitespace-nowrap hover:text-[#A82F0D] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C73A12]"
+                >
+                  <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Shuffle</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2" data-testid="random-examples">
+              {exampleLinks.map((example) => (
+                <button
+                  key={example.id}
+                  type="button"
+                  onClick={() => handleUseExample(example.url)}
+                  className="group flex items-center justify-between gap-3 rounded-md px-2.5 py-2 text-left transition-colors hover:bg-[#F5F6F7] cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#C73A12]"
+                >
+                  <span className="min-w-0">
+                    <span className="block truncate text-[13px] font-medium text-[#14171C] group-hover:text-[#C73A12]">
+                      {example.title}
+                    </span>
+                    <span className="block font-mono text-[11px] text-[#5A6472]">
+                      {example.kindLabel} · {example.platform}
+                    </span>
+                  </span>
+                  <span className="text-[12px] font-medium text-[#5A6472] whitespace-nowrap shrink-0 group-hover:text-[#C73A12]">
+                    Use
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Built-in real studio reference clips */}
+          <div className="mt-4 border-t border-[#EEF0F3] pt-4">
             <div className="mb-2.5 flex items-center justify-between gap-3">
               <span className="text-[12px] font-medium text-[#4B5563]">
                 Studio reference links (real audio synthesized for instant batch testing)
