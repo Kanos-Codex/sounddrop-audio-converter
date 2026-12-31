@@ -27,6 +27,11 @@ import {
   type MediaAvailability,
 } from './extractors.ts';
 import {
+  formatSpawnBinaryError,
+  resolveFfmpegBinary,
+  resolveFfprobeBinary,
+} from './ffmpeg.ts';
+import {
   UrlValidationError,
   resolveConfinedPath,
   sanitizeDownloadFilename,
@@ -251,12 +256,12 @@ export async function probeLocalFile(filePath: string, sourceLabel: string, sour
       '-select_streams', 'a:0',
       filePath,
     ];
-    const child = spawn('ffprobe', args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(resolveFfprobeBinary(), args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     child.stdout.on('data', (chunk) => outChunks.push(chunk));
     child.stderr.on('data', (chunk) => errChunks.push(chunk));
-    child.on('error', reject);
+    child.on('error', (err) => reject(new UrlValidationError(formatSpawnBinaryError(err, 'ffprobe'), 500)));
     child.on('close', (code) => {
       if (code !== 0) {
         reject(new UrlValidationError(Buffer.concat(errChunks).toString('utf8').trim() || 'Could not read media stream.'));
@@ -923,10 +928,13 @@ export function ensureSampleAudioFile(sampleId: string): Promise<string> {
       '-metadata', `album=${clip.album}`,
       targetPath,
     ];
-    const child = spawn('ffmpeg', args, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(resolveFfmpegBinary(), args, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
     const errChunks: Buffer[] = [];
     child.stderr.on('data', (d) => errChunks.push(d));
-    child.on('error', reject);
+    child.on('error', (err) => {
+      sampleCache.delete(sampleId);
+      reject(new Error(formatSpawnBinaryError(err, 'ffmpeg')));
+    });
     child.on('close', (code) => {
       if (code !== 0) {
         sampleCache.delete(sampleId);
@@ -1097,7 +1105,7 @@ async function executeConversionJob(job: InternalJob, opts: ConvertRequestOption
   const startedAt = performance.now();
 
   await new Promise<void>((resolve, reject) => {
-    const child = spawn('ffmpeg', args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(resolveFfmpegBinary(), args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
     const errChunks: Buffer[] = [];
     let progressBuf = '';
 
@@ -1129,7 +1137,7 @@ async function executeConversionJob(job: InternalJob, opts: ConvertRequestOption
     child.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
     child.on('error', (err) => {
       job.abortController?.signal.removeEventListener('abort', onAbort);
-      reject(err);
+      reject(new UrlValidationError(formatSpawnBinaryError(err, 'ffmpeg'), 500));
     });
     child.on('close', (code) => {
       job.abortController?.signal.removeEventListener('abort', onAbort);
